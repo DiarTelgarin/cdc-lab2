@@ -1,4 +1,4 @@
-"""One node of the replicated chat and key-value store."""
+"""One node of the replicated chat and key-value store, plus Chandy-Lamport snapshots."""
 import json
 import os
 import queue
@@ -21,6 +21,9 @@ received = set()                                # ids we already have
 store = {}                                      # key -> list of versions
 writes = {}                                     # key -> last counter this node used
 outbox = {peer: queue.Queue() for peer in PEERS}
+NAMES = [peer.split(":")[0] for peer in PEERS]  # e.g. ["node-b", "node-c"]
+balance = 1000
+snapshots = {}                                  # id -> what this node recorded
 
 
 def sender(peer):
@@ -123,6 +126,67 @@ def receive_kv(msg):
         add_version(msg["key"], msg["version"])
 
 
+# ---------- bank and snapshot ----------
+
+# Money and markers use the same queue per peer, so each channel is FIFO:
+# a marker can never overtake a transfer that was sent before it.
+
+def send(name, msg):
+    """Call with the lock held, so queue order matches the order of events."""
+    msg.update({"id": uuid.uuid4().hex, "from": NODE_ID})
+    outbox[PEERS[NAMES.index(name)]].put(msg)
+
+
+def transfer(to, amount):
+    global balance
+    with lock:
+        balance -= amount
+        send(to, {"type": "money", "amount": amount})
+
+
+def record(sid):
+    """Save my balance, start recording all channels, send markers. Lock held."""
+    snapshots[sid] = {"balance": balance,
+                      "in_flight": {name: [] for name in NAMES},
+                      "open": set(NAMES)}
+    for name in NAMES:
+        send(name, {"type": "marker", "snapshot": sid})
+
+
+def start_snapshot():
+    with lock:
+        sid = uuid.uuid4().hex
+        record(sid)
+        return sid
+
+
+def receive_bank(msg):
+    global balance
+    with lock:
+        if msg["id"] in received:               # duplicate after a retry
+            return
+        received.add(msg["id"])
+        source = msg["from"]
+        if msg["type"] == "money":
+            balance += msg["amount"]
+            for snap in snapshots.values():
+                if source in snap["open"]:      # sent before the marker: in flight
+                    snap["in_flight"][source].append(msg["amount"])
+        else:
+            if msg["snapshot"] not in snapshots:
+                record(msg["snapshot"])
+            snapshots[msg["snapshot"]]["open"].discard(source)
+
+
+def get_snapshot(sid):
+    with lock:
+        snap = snapshots.get(sid)
+        if snap is None:
+            return None
+        return {"done": not snap["open"], "balance": snap["balance"],
+                "in_flight": {n: list(a) for n, a in snap["in_flight"].items()}}
+
+
 # ---------- HTTP ----------
 
 class Handler(BaseHTTPRequestHandler):
@@ -150,16 +214,32 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 versions = list(store.get(self.path[len("/kv/"):], []))
             return self.reply(200, {"versions": versions})
+        if self.path == "/balance":
+            with lock:
+                amount = balance
+            return self.reply(200, {"balance": amount})
+        if self.path.startswith("/snapshot/"):
+            snap = get_snapshot(self.path[len("/snapshot/"):])
+            if snap is not None:
+                return self.reply(200, snap)
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/say":
             say(self.body()["text"])
             return self.reply(200, {"ok": True})
+        if self.path == "/transfer":
+            data = self.body()
+            transfer(data["to"], data["amount"])
+            return self.reply(200, {"ok": True})
+        if self.path == "/snapshot":
+            return self.reply(200, {"id": start_snapshot()})
         if self.path == "/internal":
             msg = self.body()
             if msg.get("type") == "kv":
                 receive_kv(msg)
+            elif msg.get("type") in ("money", "marker"):
+                receive_bank(msg)
             else:
                 receive(msg)
             return self.reply(200, {"ok": True})
