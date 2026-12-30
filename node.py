@@ -13,6 +13,7 @@ PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8
 
 lock = threading.Lock()
 lamport = 0
+vc = {}                                         # vector clock: node -> counter
 log = []                                        # messages in the order we got them
 received = set()                                # ids we already have
 outbox = {peer: queue.Queue() for peer in PEERS}
@@ -39,8 +40,9 @@ def say(text):
     global lamport
     with lock:
         lamport += 1
-        msg = {"id": uuid.uuid4().hex, "text": text,
-               "from": NODE_ID, "lamport": lamport}
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+        msg = {"id": uuid.uuid4().hex, "text": text, "from": NODE_ID,
+               "lamport": lamport, "vc": dict(vc)}      # copy of the clock
         received.add(msg["id"])
         log.append(msg)
         for q in outbox.values():
@@ -54,6 +56,9 @@ def receive(msg):
             return
         received.add(msg["id"])
         lamport = max(lamport, msg["lamport"]) + 1
+        for node, counter in msg["vc"].items():
+            vc[node] = max(vc.get(node, 0), counter)
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
         log.append(msg)
 
 
@@ -74,7 +79,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"node": NODE_ID})
         if self.path == "/log":
             with lock:
-                messages = [{"text": m["text"], "from": m["from"], "lamport": m["lamport"]}
+                messages = [{"text": m["text"], "from": m["from"],
+                             "lamport": m["lamport"], "vc": m["vc"]}
                             for m in log]
             return self.reply(200, {"messages": messages})
         self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
