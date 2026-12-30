@@ -14,7 +14,9 @@ PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8
 lock = threading.Lock()
 lamport = 0
 vc = {}                                         # vector clock: node -> counter
-log = []                                        # messages in the order we got them
+log = []                                        # messages we have shown
+count = {}                                      # node -> how many of its messages are in log
+pending = []                                    # messages waiting for an earlier one
 received = set()                                # ids we already have
 outbox = {peer: queue.Queue() for peer in PEERS}
 
@@ -36,30 +38,52 @@ def sender(peer):
                 time.sleep(0.2)
 
 
+def show(msg):
+    log.append(msg)
+    count[msg["from"]] = count.get(msg["from"], 0) + 1
+
+
 def say(text):
     global lamport
     with lock:
         lamport += 1
         vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
         msg = {"id": uuid.uuid4().hex, "text": text, "from": NODE_ID,
-               "lamport": lamport, "vc": dict(vc)}      # copy of the clock
+               "lamport": lamport, "vc": dict(vc),
+               "seen": dict(count)}             # what we had before this message
         received.add(msg["id"])
-        log.append(msg)
+        show(msg)
         for q in outbox.values():
             q.put(msg)
 
 
-def receive(msg):
+def ready(msg):
+    return all(count.get(node, 0) >= n for node, n in msg["seen"].items())
+
+
+def deliver(msg):
     global lamport
+    lamport = max(lamport, msg["lamport"]) + 1
+    for node, counter in msg["vc"].items():
+        vc[node] = max(vc.get(node, 0), counter)
+    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+    show(msg)
+
+
+def receive(msg):
     with lock:
         if msg["id"] in received:               # duplicate: ignore
             return
         received.add(msg["id"])
-        lamport = max(lamport, msg["lamport"]) + 1
-        for node, counter in msg["vc"].items():
-            vc[node] = max(vc.get(node, 0), counter)
-        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
-        log.append(msg)
+        pending.append(msg)
+        progress = True
+        while progress:                         # one message may unblock others
+            progress = False
+            for m in pending[:]:
+                if ready(m):
+                    pending.remove(m)
+                    deliver(m)
+                    progress = True
 
 
 class Handler(BaseHTTPRequestHandler):
