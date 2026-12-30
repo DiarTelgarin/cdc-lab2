@@ -1,4 +1,4 @@
-"""One node of the replicated chat."""
+"""One node of the replicated chat and key-value store."""
 import json
 import os
 import queue
@@ -18,6 +18,8 @@ log = []                                        # messages we have shown
 count = {}                                      # node -> how many of its messages are in log
 pending = []                                    # messages waiting for an earlier one
 received = set()                                # ids we already have
+store = {}                                      # key -> list of versions
+writes = {}                                     # key -> last counter this node used
 outbox = {peer: queue.Queue() for peer in PEERS}
 
 
@@ -38,6 +40,13 @@ def sender(peer):
                 time.sleep(0.2)
 
 
+def broadcast(msg):
+    for q in outbox.values():
+        q.put(msg)
+
+
+# ---------- chat ----------
+
 def show(msg):
     log.append(msg)
     count[msg["from"]] = count.get(msg["from"], 0) + 1
@@ -53,8 +62,7 @@ def say(text):
                "seen": dict(count)}             # what we had before this message
         received.add(msg["id"])
         show(msg)
-        for q in outbox.values():
-            q.put(msg)
+        broadcast(msg)
 
 
 def ready(msg):
@@ -86,6 +94,37 @@ def receive(msg):
                     progress = True
 
 
+# ---------- key-value store ----------
+
+def leq(x, y):
+    """True if clock x is before or equal to clock y."""
+    return all(n <= y.get(node, 0) for node, n in x.items())
+
+
+def add_version(key, new):
+    versions = store.get(key, [])
+    if any(leq(new["vc"], v["vc"]) for v in versions):
+        return                                  # old or duplicate
+    store[key] = [v for v in versions if not leq(v["vc"], new["vc"])] + [new]
+
+
+def put(key, value, context):
+    with lock:
+        writes[key] = max(writes.get(key, 0), context.get(NODE_ID, 0)) + 1
+        clock = dict(context)
+        clock[NODE_ID] = writes[key]
+        version = {"value": value, "vc": clock}
+        add_version(key, version)
+        broadcast({"type": "kv", "key": key, "version": version})
+
+
+def receive_kv(msg):
+    with lock:
+        add_version(msg["key"], msg["version"])
+
+
+# ---------- HTTP ----------
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -107,19 +146,31 @@ class Handler(BaseHTTPRequestHandler):
                              "lamport": m["lamport"], "vc": m["vc"]}
                             for m in log]
             return self.reply(200, {"messages": messages})
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = list(store.get(self.path[len("/kv/"):], []))
+            return self.reply(200, {"versions": versions})
+        self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/say":
             say(self.body()["text"])
             return self.reply(200, {"ok": True})
         if self.path == "/internal":
-            receive(self.body())
+            msg = self.body()
+            if msg.get("type") == "kv":
+                receive_kv(msg)
+            else:
+                receive(msg)
             return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path.startswith("/kv/"):
+            data = self.body()
+            put(self.path[len("/kv/"):], data["value"], data.get("context", {}))
+            return self.reply(200, {"ok": True})
+        self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
